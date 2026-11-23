@@ -119,8 +119,15 @@ async function movers() {
   const w = d.winners || [], l = d.losers || [], t = d.mostTraded || [];
   const shaped = [...w, ...l, ...t].every((r) => r.symbol && typeof r.changePct === 'number' && typeof r.avgPrice === 'number');
   const valued = t.every((r) => typeof r.value === 'number');
-  check('GET /api/movers', res.status === 200 && w.length > 0 && l.length > 0 && t.length > 0 && shaped && valued,
+  // MSE can legitimately publish an empty panel for a session (a day with no
+  // gainers leaves `winners` at []). The feed is faithful; requiring every
+  // panel to be non-empty turned real market data into a red smoke run.
+  const panels = w.length + l.length + t.length;
+  check('GET /api/movers', res.status === 200 && panels > 0 && shaped && valued,
     `winners ${w.length}, losers ${l.length}, mostTraded ${t.length}${valued ? '' : ' — a traded row has no turnover'}`, ms);
+  if (res.status === 200 && panels > 0 && w.length === 0) {
+    note('winners panel is empty for this session — MSE publishes none on a market-wide down day');
+  }
 }
 
 async function sparks() {

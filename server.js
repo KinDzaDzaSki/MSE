@@ -7,7 +7,7 @@ const macroLib = require('./lib/macro');
 let macroRefreshInFlight = null; // shared so ten readers trigger one refresh
 const db = require('./lib/db');
 const log = require('./lib/logger');
-const { getFX, getFXList } = require('./lib/fx');
+const { getFX, getFXList, maybeRefreshFX } = require('./lib/fx');
 const { marketInfo } = require('./lib/market');
 const CoLogo = require('./public/logo.js');
 const FinView = require('./public/finview.js');
@@ -340,7 +340,9 @@ async function handleApi(req, res, url) {
       arr = arr.filter((q) => active.has(q.symbol));
     }
     arr.sort((a, b) => (b.value || 0) - (a.value || 0));
-    return sendJson(res, { quotes: arr, marketOpen: store.isMarketOpen(), pollActive: store.schedulerInfo().pollActive, lastPoll: store.lastPoll }, 200, req, 60);
+    // Closed market: the snapshot is final until the next session, so the edge
+    // may hold it far longer than the 60 s a live session needs.
+    return sendJson(res, { quotes: arr, marketOpen: store.isMarketOpen(), pollActive: store.schedulerInfo().pollActive, lastPoll: store.lastPoll }, 200, req, store.isMarketOpen() ? 60 : 900);
   }
 
   if (url.pathname === '/api/sparks') {
@@ -505,6 +507,23 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (url.pathname === '/api/cron/fx') {
+    // Daily NBRM rate list, in its own invocation: the upstream fetch can take
+    // several seconds and a fire-and-forget start is exactly what a serverless
+    // freeze cuts in half, leaving the €/$ chip empty.
+    const secret = process.env.CRON_SECRET;
+    if (secret && req.headers['authorization'] !== `Bearer ${secret}`) {
+      return sendJson(res, { error: 'forbidden' }, 403);
+    }
+    try {
+      await maybeRefreshFX();
+      const fx = await getFX();
+      return sendJson(res, { ok: !!fx.eur, ...fx }, fx.eur ? 200 : 500, req, 0);
+    } catch (e) {
+      return sendJson(res, { error: e.message }, 500);
+    }
+  }
+
   if (url.pathname === '/api/cron/backfill') {
     // The daily bars. Nothing scheduled this before, so every symbol's history
     // froze at the last manual run while quotes kept polling — the cards drew a
@@ -617,6 +636,11 @@ async function handleApi(req, res, url) {
 
   if (url.pathname === '/api/fx') {
     // NBRM daily middle rates (EUR/USD), refreshed once per day server-side.
+    // The scheduler primes this fire-and-forget at boot, which a serverless
+    // invocation can freeze mid-fetch, so the reader also drives it. NBRM can
+    // take several seconds from a Frankfurt function, hence the 15 s budget;
+    // the guard inside makes every call after the first one a cheap no-op.
+    await withTimeoutMs(maybeRefreshFX(), 15000, 'fx refresh').catch(() => {});
     const fx = await getFX();
     return sendJson(res, fx, 200, req, 3600);
   }
@@ -839,6 +863,19 @@ async function sendHome(req, res) {
       const quotes = Object.values(await store.getQuotes());
       const rows = ssrQuoteRows(quotes, 13);
       if (rows) html = html.replace('<tbody id="quotesBody"></tbody>', `<tbody id="quotesBody">\n${rows}\n</tbody>`);
+      // First-paint payload: the client seeds its caches from this, so the table
+      // AND the movers strip are complete before any fetch starts.
+      try {
+        const boot = {
+          quotes,
+          movers: await store.getMovers(),
+          indices: await store.getIndices(),
+          marketOpen: store.isMarketOpen(),
+          pollActive: store.schedulerInfo().pollActive,
+          lastPoll: store.lastPoll,
+        };
+        html = html.replace('</body>', `<script>window.__BOOT=${JSON.stringify(boot).replace(/</g, '\\u003c')};</script>\n</body>`);
+      } catch (e) { /* the client still has its fetches */ }
       // The version the footer should show even if /api/version never answers.
       // app.js used to carry a stale literal fallback.
       html = html.replace('<head>', `<head>\n<script>window.__APP_VERSION=${JSON.stringify(PKG.version)};</script>`);
@@ -1583,12 +1620,49 @@ const server = http.createServer(async (req, res) => {
       xml = buildSitemapXml(prim);
       sitemapCache = { xml, at: Date.now() };
     } catch (e) {
-      log.warn(`sitemap build failed, serving fallback: ${e.message}`);
-      xml = (sitemapCache && sitemapCache.xml) || STATIC_SITEMAP_XML;
-      cache = 'public, max-age=300, s-maxage=300';
+      log.warn(`sitemap build failed (${e.message}), falling back to the symbol list`);
+      // A single small meta row instead of 147 JSONB quote payloads: if the
+      // quotes read is what timed out, this still yields a full sitemap rather
+      // than the near-empty static one that reads as "0 discovered pages".
+      try {
+        const active = await withTimeoutMs(db.getMeta('active', null), 1500, 'sitemap active');
+        if (Array.isArray(active) && active.length) {
+          xml = buildSitemapXml(active.slice().sort());
+          cache = 'public, max-age=300, s-maxage=300';
+        }
+      } catch (e2) {
+        log.warn(`sitemap symbol-list fallback failed: ${e2.message}`);
+      }
+      if (!xml) {
+        xml = (sitemapCache && sitemapCache.xml) || STATIC_SITEMAP_XML;
+        cache = 'public, max-age=300, s-maxage=300';
+      }
     }
-    res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': cache });
+    res.writeHead(200, {
+      'Content-Type': 'application/xml; charset=utf-8',
+      // An explicit length instead of chunked: Googlebot is fine with chunked,
+      // but a complete, self-describing 200 removes the last thing any
+      // intermediary could disagree about.
+      'Content-Length': Buffer.byteLength(xml),
+      'Cache-Control': cache,
+    });
     return res.end(xml);
+  }
+
+  // A second, independent URL for the same content. If Google's record for
+  // /sitemap.xml is wedged from an old failing build, a fresh path resets it —
+  // and a sitemap index is the shape Google re-reads most reliably.
+  if (url.pathname === '/sitemap_index.xml') {
+    const idx = '<?xml version="1.0" encoding="UTF-8"?>\n'
+      + '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+      + '  <sitemap><loc>https://mseberza.info/sitemap.xml</loc></sitemap>\n'
+      + '</sitemapindex>\n';
+    res.writeHead(200, {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Content-Length': Buffer.byteLength(idx),
+      'Cache-Control': 'public, max-age=3600, s-maxage=3600',
+    });
+    return res.end(idx);
   }
 
   const sm = url.pathname.match(/^\/s\/([A-Za-z0-9]+)$/);

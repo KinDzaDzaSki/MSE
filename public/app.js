@@ -2603,6 +2603,25 @@ $('#themeToggle').addEventListener('click', () => {
 (async function init() {
   document.documentElement.lang = lang === 'mk' ? 'mk' : 'en';
   applyStaticI18n();
+  // Server-injected first payload: the homepage ships its quotes, official
+  // movers and market state inside the HTML, so the table and the side strip
+  // paint on the first frame instead of showing «Вчитување…» until four
+  // sequential API round trips finish (MBI → FX → quotes → movers).
+  try {
+    const b = window.__BOOT;
+    if (b) {
+      if (Array.isArray(b.quotes) && b.quotes.length) quotesCache = b.quotes;
+      if (b.movers && Array.isArray(b.movers.winners)) moversCache = b.movers;
+      if (b.marketOpen != null) marketIsOpen = b.marketOpen;
+      if (b.pollActive != null) dataStillMoving = !!b.pollActive;
+      if (b.lastPoll) marketState = { open: marketIsOpen, lastPoll: b.lastPoll };
+      if (quotesCache.length) {
+        renderTable();
+        buildMoversLookup();
+        renderSidebar();
+      }
+    }
+  } catch (e) { /* fall through to the fetches */ }
   // Reflect state restored from the URL without an extra empty render.
   if (view === 'all') {
     const bl = $('#btnLiquid'), ba = $('#btnAll');
@@ -2615,15 +2634,13 @@ $('#themeToggle').addEventListener('click', () => {
   registerSW();
   setupOfflineBanner();
   initPush();
-  // Sparklines + official movers first, in parallel with the rest: the strip
-  // shows "Вчитување…" until /api/movers responds (never derived numbers).
+  // Everything the first screen needs, in ONE parallel wave: sparklines,
+  // official movers, the index chip, FX and the quotes table. These used to run
+  // in series (MBI → FX → quotes), which is what made «Вчитување…» linger on a
+  // cold function.
   loadSparks();
   loadMovers();
-  await loadMBI();
-  await loadFX();
-  // Dividends load with the quotes: the yield column has to be populated on the
-  // first render, not only after the tab is opened.
-  await Promise.all([loadQuotes(), loadDividends()]);
+  await Promise.all([loadMBI(), loadFX(), loadQuotes(), loadDividends()]);
   // Market-aware scheduler: polls fast when open, slow when closed, no
   // table re-render or sparkline rebuild when there's nothing new to show.
   scheduleNextPoll();
