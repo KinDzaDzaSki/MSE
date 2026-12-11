@@ -529,12 +529,21 @@ async function handleApi(req, res, url) {
     // froze at the last manual run while quotes kept polling — the cards drew a
     // chart weeks behind their own price. Budgeted + cursor in meta: one run
     // usually covers all symbols, a slow one resumes on the next invocation.
+    //
+    // This work has to happen INSIDE the invocation that answers the request.
+    // Background work started after a response is best-effort on serverless —
+    // the boot poll kicks the same walk off and is frozen mid-flight often
+    // enough that history lagged two sessions behind the quotes. Hence the
+    // 20 s budget (maxDuration in vercel.json keeps the function alive for it)
+    // and a 14-day window instead of 60: the same rows minus the payload that
+    // the deeper backfills already own.
     const secret = process.env.CRON_SECRET;
     if (secret && req.headers['authorization'] !== `Bearer ${secret}`) {
       return sendJson(res, { error: 'forbidden' }, 403);
     }
     try {
-      return sendJson(res, { ok: true, ...(await store.dailyBackfillStep({ budgetMs: 9000 })) }, 200, req, 0);
+      const out = await store.dailyBackfillStep({ budgetMs: 20000, concurrency: 8, days: 14 });
+      return sendJson(res, { ok: true, ...out }, 200, req, 0);
     } catch (e) {
       return sendJson(res, { error: e.message }, 500);
     }
