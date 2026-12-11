@@ -173,6 +173,34 @@ async function indexDepth() {
   if (m && Number(m[3]) >= 2025) note(`MBI10 stops at ${r[0].date} — the index backfill asks for the current + previous year only, not the 2001 floor the symbols get`);
 }
 
+// Every chart has to end on the session its price belongs to. The index bars are
+// written by the poll itself (pollIndices appends today's row), so MBI10's newest
+// bar is the server's own "this session is known" marker — a symbol that traded
+// today may not lag it. This is the regression that shipped once: quotes moved to
+// today while every card's sparkline, % change, daily change and 52-week range
+// stayed on the last day the cron-only, budget-bounded history backfill reached.
+async function chartFreshness() {
+  const label = 'chart freshness (top traded end on the index session)';
+  const { body: ib } = await get('/api/history/MBI10?range=1M');
+  const irows = (parse(ib, 'MBI10').rows) || [];
+  const latest = irows.length ? irows[irows.length - 1].date : null;
+  if (!latest) return fail(label, 'no MBI10 rows to compare against');
+  const { body: qb } = await get('/api/quotes');
+  const top = (parse(qb, '/api/quotes').quotes || [])
+    .filter((x) => x.primary && x.value > 0)          // traded this session
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 6);
+  const behind = [];
+  for (const q of top) {
+    const { body } = await get(`/api/history/${q.symbol}?range=1M&cb=${Date.now()}`);
+    const rows = parse(body, q.symbol).rows || [];
+    const last = rows.length ? rows[rows.length - 1].date : '—';
+    if (last !== latest) behind.push(`${q.symbol} ${last}`);
+  }
+  check(label, top.length > 0 && behind.length === 0,
+    `index ${latest} · ${top.length - behind.length}/${top.length} match${behind.length ? ' · behind: ' + behind.join(', ') : ''}`);
+}
+
 async function miscApi() {
   for (const [path, probe] of [
     ['/health', (d) => d.ok === true],
@@ -275,7 +303,7 @@ async function negatives() {
   console.log(`repo version ${PKG.version}\n`);
   const t0 = Date.now();
   const steps = [version, shell, quotes, indices, movers, sparks,
-    () => history('KMB', '1Y', 20), () => history('KMB', 'ALL', 60), indexDepth,
+    () => history('KMB', '1Y', 20), () => history('KMB', 'ALL', 60), indexDepth, chartFreshness,
     miscApi, macroSeries, crawl, pages, assets, negatives];
   for (const step of steps) {
     try { await step(); } catch (e) { fail('check threw', e.message); }
